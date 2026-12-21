@@ -1824,6 +1824,17 @@ typedef struct {
     size_t rejected_len;
     int retry_compared; /* the write after the rejection was compared */
     int retry_mismatch; /* ... and it differed from the rejected one */
+    /*
+     * The last accepted fragment. A fragment parked behind a suspended write
+     * can reach the transport twice: once when the record layer resumes it,
+     * and again if the handshake retransmits it before learning that it was
+     * delivered. DTLS receivers ignore such duplicates, so an exact
+     * repetition of the previously accepted fragment is not a discontinuity.
+     */
+    unsigned char last[8192];
+    size_t last_len;
+    long last_off;
+    long last_flen;
 } frag_bio;
 
 /*
@@ -1898,8 +1909,30 @@ static int frag_write(BIO *bio, const char *buf, size_t len, size_t *written)
         long off, flen;
 
         if (frag_handshake_info(buf, len, &off, &flen)) {
-            if (off != 0 && off != f->next_off)
+            /*
+             * A whole-fragment repetition of the previously accepted
+             * fragment is a legal DTLS retransmission duplicate, not a
+             * discontinuity: the receiver ignores it and message
+             * contiguity is unaffected. The record header carries a new
+             * record sequence number on the retry, so only the handshake
+             * layer is compared. Only a *new* fragment must start where
+             * the previous one ended.
+             */
+            if (off == f->last_off && flen == f->last_flen
+                && len == f->last_len
+                && memcmp(buf + DTLS1_RT_HEADER_LENGTH,
+                       f->last + DTLS1_RT_HEADER_LENGTH,
+                       len - DTLS1_RT_HEADER_LENGTH)
+                    == 0) {
+                /* duplicate of the last accepted fragment: no shift check */
+            } else if (off != 0 && off != f->next_off) {
                 f->offset_mismatch = 1;
+            }
+            f->last_len = len <= sizeof(f->last) ? len : 0;
+            if (f->last_len > 0)
+                memcpy(f->last, buf, f->last_len);
+            f->last_off = off;
+            f->last_flen = flen;
             f->next_off = off + flen;
         }
     }
@@ -2579,15 +2612,6 @@ static int test_dtls_fragment_write_retry(int idx)
 #ifdef OPENSSL_NO_DTLS1_3
     if (dtls13)
         return TEST_skip("DTLS 1.3 is disabled");
-#endif
-#ifndef OPENSSL_NO_DTLS1_3_MINUNIHDR
-    return TEST_skip("frag_bio() treats every accepted fragment as"
-                     " continuing the offset run of the previous one, but a"
-                     " fragment parked behind a suspended write reaches the"
-                     " transport twice under a header without a length field:"
-                     " once when the record layer resumes it and again when"
-                     " the handshake retransmits it before learning of its"
-                     " delivery");
 #endif
 
     if (!TEST_true(create_ssl_ctx_pair(NULL, DTLS_server_method(),
