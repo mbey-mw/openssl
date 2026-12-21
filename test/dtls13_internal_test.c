@@ -6355,37 +6355,61 @@ end:
 #define PHA_ACK_STOPS_TIMER_MAX_RECS 4
 
 /*
- * Split a buffer of concatenated DTLS 1.3 unified-header records -- as
- * produced by this stack's own writer, which always sets both the
- * sequence-number and length bits -- into its individual records' lengths,
- * so each can be delivered to the peer as its own separate datagram.
+ * Parse one received datagram into its individual DTLS 1.3 records and
+ * append each of them, stored contiguously, to the store, recording its
+ * offset and length there so the caller can deliver the records to the
+ * peer separately.
+ *
+ * Any unified-header shape this stack's writer produces is handled: a
+ * record with the length bit set carries a two-byte length after its
+ * header, while a record with the length bit clear has no length field at
+ * all and stretches to the end of its datagram -- which is why records
+ * have to be split per datagram rather than over a concatenation of whole
+ * datagrams.
+ *
+ * Returns the total number of records collected so far, or -1 if a
+ * datagram is not made of whole recognized records or would overflow.
  */
 static int split_unified_header_records(const unsigned char *in, size_t inlen,
-    size_t reclen[PHA_ACK_STOPS_TIMER_MAX_RECS])
+    unsigned char *store, size_t storesz, size_t *storelen,
+    size_t rec_off[], size_t reclen[], int max, int start)
 {
     size_t off = 0;
-    int n = 0;
+    int n = start;
 
     while (off < inlen) {
-        size_t len;
+        size_t hdrlen, len;
 
-        if (n >= PHA_ACK_STOPS_TIMER_MAX_RECS
-            || inlen - off < DTLS13_UNI_HDR_FIXED_LENGTH
-            || !DTLS13_UNI_HDR_FIX_BITS_IS_SET(in[off])
-            || DTLS13_UNI_HDR_CID_BIT_IS_SET(in[off])
-            || !DTLS13_UNI_HDR_LEN_BIT_IS_SET(in[off])
-            || !DTLS13_UNI_HDR_SEQ_BIT_IS_SET(in[off]))
+        if (n >= max
+                || inlen - off < DTLS13_UNI_HDR_FIXED_LENGTH
+                || !DTLS13_UNI_HDR_FIX_BITS_IS_SET(in[off])
+                || DTLS13_UNI_HDR_CID_BIT_IS_SET(in[off]))
             return -1;
-        len = DTLS13_UNI_HDR_FIXED_LENGTH
-            + (((size_t)in[off + 3] << 8) | in[off + 4]);
-        if (inlen - off < len)
+        /*
+         * Either shape must parse: with the length bit clear the record
+         * carries no length field at all and fills its whole datagram,
+         * while with it set a two-byte length follows the fixed part --
+         * whatever width the sequence number field has.
+         */
+        hdrlen = DTLS13_UNI_HDR_FIXED_LENGTH;
+        if (DTLS13_UNI_HDR_LEN_BIT_IS_SET(in[off])) {
+            len = hdrlen
+                + (((size_t)in[off + hdrlen - 2] << 8)
+                   | in[off + hdrlen - 1]);
+        } else {
+            len = inlen - off;
+        }
+        if (inlen - off < len || *storelen + len > storesz)
             return -1;
-        reclen[n++] = len;
+        rec_off[n] = *storelen;
+        reclen[n] = len;
+        memcpy(store + *storelen, in + off, len);
+        *storelen += len;
+        n++;
         off += len;
     }
     return n;
 }
-
 /*
  * A datagram sent before PHA can arrive between Certificate and Finished.
  * This reaches the generic application-data fallback in TLS_ST_SR_CERT,
@@ -6399,18 +6423,12 @@ static int test_dtls13_pha_interleaved_app_data(int idx)
     SSL_CTX *sctx = NULL, *cctx = NULL;
     SSL *server = NULL, *client = NULL;
     SSL_CONNECTION *sc;
-    unsigned char held[2048], flight[4096], buf[64];
+    unsigned char held[2048], flight[4096], store[8192], buf[64];
     const unsigned char msg[] = { 'G', 'O', 'O', 'D' };
-    size_t flightlen = 0, reclen[PHA_ACK_STOPS_TIMER_MAX_RECS];
+    size_t storelen = 0, rec_off[PHA_ACK_STOPS_TIMER_MAX_RECS];
+    size_t reclen[PHA_ACK_STOPS_TIMER_MAX_RECS];
     int heldlen, nrec, ret, testresult = 0;
 
-#ifndef OPENSSL_NO_DTLS1_3_MINUNIHDR
-    return TEST_skip("split_unified_header_records() requires the length bit"
-                     " in every unified header and splits one buffer holding"
-                     " concatenated datagrams, but a record without a length"
-                     " field ends with its datagram, so datagrams cannot be"
-                     " concatenated before they are split");
-#endif
     if (!TEST_true(create_ssl_ctx_pair(NULL, DTLS_server_method(),
             DTLS_client_method(), DTLS1_3_VERSION, DTLS1_3_VERSION,
             &sctx, &cctx, cert, privkey))
@@ -6439,18 +6457,20 @@ static int test_dtls13_pha_interleaved_app_data(int idx)
         goto end;
 
     /* Split the real empty-Certificate/Finished response into two records. */
+    nrec = 0;
     while (BIO_ctrl_pending(SSL_get_rbio(server)) > 0) {
-        if (!TEST_size_t_lt(flightlen, sizeof(flight)))
-            goto end;
-        ret = BIO_read(SSL_get_rbio(server), flight + flightlen,
-            (int)(sizeof(flight) - flightlen));
+        ret = BIO_read(SSL_get_rbio(server), flight, (int)sizeof(flight));
         if (!TEST_int_gt(ret, 0))
             goto end;
-        flightlen += (size_t)ret;
+        nrec = split_unified_header_records(flight, (size_t)ret, store,
+            sizeof(store), &storelen, rec_off, reclen,
+            PHA_ACK_STOPS_TIMER_MAX_RECS, nrec);
+        if (!TEST_int_ge(nrec, 0))
+            goto end;
     }
-    nrec = split_unified_header_records(flight, flightlen, reclen);
     if (!TEST_int_eq(nrec, 2)
-        || !TEST_int_eq(BIO_write(SSL_get_rbio(server), flight, (int)reclen[0]),
+        || !TEST_int_eq(BIO_write(SSL_get_rbio(server),
+                            store + rec_off[0], (int)reclen[0]),
             (int)reclen[0]))
         goto end;
     ret = SSL_read(server, buf, sizeof(buf));
@@ -6471,8 +6491,8 @@ static int test_dtls13_pha_interleaved_app_data(int idx)
             goto end;
     }
 
-    if (!TEST_int_eq(BIO_write(SSL_get_rbio(server), flight + reclen[0],
-                         (int)reclen[1]),
+    if (!TEST_int_eq(BIO_write(SSL_get_rbio(server),
+                         store + rec_off[1], (int)reclen[1]),
             (int)reclen[1]))
         goto end;
     ret = SSL_read(server, buf, sizeof(buf));
@@ -6533,20 +6553,15 @@ static int test_dtls13_pha_ack_stops_timer(void)
     DTLS1_RECORD_NUMBER *recnum;
     piterator iter;
     pitem *item;
-    unsigned char dgram[4096], ack[18], buf[256];
-    size_t dgramlen, reclen[PHA_ACK_STOPS_TIMER_MAX_RECS], off;
+    unsigned char dgram[4096], store[8192], ack[18], buf[256];
+    size_t storelen = 0;
+    size_t rec_off[PHA_ACK_STOPS_TIMER_MAX_RECS];
+    size_t reclen[PHA_ACK_STOPS_TIMER_MAX_RECS];
     WPACKET pkt;
     uint64_t epoch, seqnum;
     size_t acklen, written;
     int ret, nrec, i, testresult = 0;
 
-#ifndef OPENSSL_NO_DTLS1_3_MINUNIHDR
-    return TEST_skip("split_unified_header_records() requires the length bit"
-                     " in every unified header and splits one buffer holding"
-                     " concatenated datagrams, but a record without a length"
-                     " field ends with its datagram, so datagrams cannot be"
-                     " concatenated before they are split");
-#endif
     if (!TEST_true(create_ssl_ctx_pair(NULL, DTLS_server_method(),
             DTLS_client_method(), DTLS1_3_VERSION, DTLS1_3_VERSION,
             &sctx, &cctx, cert, privkey))
@@ -6585,20 +6600,23 @@ static int test_dtls13_pha_ack_stops_timer(void)
      * Capture the client's PHA response without letting the server see any
      * of it yet, and split it into its individual records.
      */
-    dgramlen = 0;
+    nrec = 0;
     while (BIO_ctrl_pending(SSL_get_rbio(server)) > 0) {
-        ret = BIO_read(SSL_get_rbio(server), dgram + dgramlen,
-            (int)(sizeof(dgram) - dgramlen));
+        ret = BIO_read(SSL_get_rbio(server), dgram, (int)sizeof(dgram));
         if (!TEST_int_gt(ret, 0))
             goto end;
-        dgramlen += (size_t)ret;
+        nrec = split_unified_header_records(dgram, (size_t)ret, store,
+            sizeof(store), &storelen, rec_off, reclen,
+            PHA_ACK_STOPS_TIMER_MAX_RECS, nrec);
+        if (!TEST_int_ge(nrec, 0))
+            goto end;
     }
-    nrec = split_unified_header_records(dgram, dgramlen, reclen);
     if (!TEST_int_ge(nrec, 2))
         goto end;
 
     /* Deliver only the Certificate. Hold the rest back. */
-    if (!TEST_int_eq(BIO_write(SSL_get_rbio(server), dgram, (int)reclen[0]),
+    if (!TEST_int_eq(BIO_write(SSL_get_rbio(server),
+                            store + rec_off[0], (int)reclen[0]),
             (int)reclen[0]))
         goto end;
     ret = SSL_read(server, buf, sizeof(buf));
@@ -6646,13 +6664,11 @@ static int test_dtls13_pha_ack_stops_timer(void)
         goto end;
 
     /* The withheld records still complete the authentication exchange. */
-    off = reclen[0];
     for (i = 1; i < nrec; i++) {
-        if (!TEST_int_eq(BIO_write(SSL_get_rbio(server), dgram + off,
-                             (int)reclen[i]),
+        if (!TEST_int_eq(BIO_write(SSL_get_rbio(server),
+                             store + rec_off[i], (int)reclen[i]),
                 (int)reclen[i]))
             goto end;
-        off += reclen[i];
     }
     ret = SSL_read(server, buf, sizeof(buf));
     if (!TEST_int_eq(SSL_get_error(server, ret), SSL_ERROR_WANT_READ)
